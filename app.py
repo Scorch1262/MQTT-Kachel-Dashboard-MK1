@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 APP_NAME = "MQTT-Kachel-Dashboard-MK1"
-APP_VERSION = "1.10.1"
+APP_VERSION = "1.11.0"
 DEFAULT_PORT = 8085
 CONFIG_FILENAME = "config.json"
 
@@ -209,6 +209,43 @@ def _gen_id(prefix="k"):
     return prefix + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(8))
 
 
+def neuer_broker(name="Broker", bid=None):
+    return {
+        "id": bid or _gen_id("b"),
+        "name": name,
+        "host": "",
+        "port": 1883,
+        "benutzer": "",
+        "passwort": "",
+        "tls": False,
+        "tls_zertifikat_nicht_pruefen": False,
+        "client_id": "kachel-" + _gen_id("")[:6],
+        "topic_filter": "#",
+        "keepalive": 30,
+    }
+
+
+def normalize_broker(b, nr=1):
+    """Einen Broker-Eintrag pruefen/vervollstaendigen."""
+    b = b if isinstance(b, dict) else {}
+    bid = str(b.get("id") or "").strip()[:20]
+    if not bid or not all(c.isalnum() or c in "-_" for c in bid):
+        bid = _gen_id("b")
+    return {
+        "id": bid,
+        "name": (str(b.get("name") or "").strip() or ("Broker %d" % nr))[:40],
+        "host": str(b.get("host") or "").strip(),
+        "port": _as_int(b.get("port"), 1883, 1, 65535),
+        "benutzer": str(b.get("benutzer") or ""),
+        "passwort": str(b.get("passwort") or ""),
+        "tls": _as_bool(b.get("tls"), False),
+        "tls_zertifikat_nicht_pruefen": _as_bool(b.get("tls_zertifikat_nicht_pruefen"), False),
+        "client_id": str(b.get("client_id") or "").strip()[:64],
+        "topic_filter": str(b.get("topic_filter") or "#").strip() or "#",
+        "keepalive": _as_int(b.get("keepalive"), 30, 5, 600),
+    }
+
+
 def default_config():
     return {
         "_hinweis": ("Konfiguration von " + APP_NAME + ". Kann mit jedem Texteditor bearbeitet werden "
@@ -220,17 +257,7 @@ def default_config():
             "titel": "MQTT Kacheln",
             "browser_oeffnen": True,
         },
-        "broker": {
-            "host": "",
-            "port": 1883,
-            "benutzer": "",
-            "passwort": "",
-            "tls": False,
-            "tls_zertifikat_nicht_pruefen": False,
-            "client_id": "",
-            "topic_filter": "#",
-            "keepalive": 30,
-        },
+        "broker": [neuer_broker("Broker 1")],
         "gruppen": [],
         "kacheln": [],
     }
@@ -472,6 +499,7 @@ def normalize_tile(t, keep_id=True):
         "breite": "schmal" if t.get("breite") == "schmal" else "normal",
         "gruppe": str(t.get("gruppe") or "").strip()[:20],
         "tasten": normalize_tasten(t.get("tasten")),
+        "broker": str(t.get("broker") or "").strip()[:20],
     }
 
 
@@ -485,18 +513,21 @@ def normalize_config(raw):
         cfg["server"]["host"] = str(s.get("host") or "0.0.0.0").strip() or "0.0.0.0"
         cfg["server"]["titel"] = (str(s.get("titel") or "").strip() or "MQTT Kacheln")[:60]
         cfg["server"]["browser_oeffnen"] = _as_bool(s.get("browser_oeffnen"), True)
-    b = raw.get("broker") or {}
-    if isinstance(b, dict):
-        cb = cfg["broker"]
-        cb["host"] = str(b.get("host") or "").strip()
-        cb["port"] = _as_int(b.get("port"), 1883, 1, 65535)
-        cb["benutzer"] = str(b.get("benutzer") or "")
-        cb["passwort"] = str(b.get("passwort") or "")
-        cb["tls"] = _as_bool(b.get("tls"), False)
-        cb["tls_zertifikat_nicht_pruefen"] = _as_bool(b.get("tls_zertifikat_nicht_pruefen"), False)
-        cb["client_id"] = str(b.get("client_id") or "").strip()[:64]
-        cb["topic_filter"] = str(b.get("topic_filter") or "#").strip() or "#"
-        cb["keepalive"] = _as_int(b.get("keepalive"), 30, 5, 600)
+    # Broker: Liste mehrerer Broker. Alte Konfigurationen (ein Broker als Objekt)
+    # werden automatisch in eine Liste mit einem Eintrag umgewandelt.
+    roh = raw.get("broker")
+    if isinstance(roh, dict):
+        roh = [dict(roh, id=roh.get("id") or "b1", name=roh.get("name") or "Broker 1")]
+    if isinstance(roh, list):
+        cfg["broker"] = []
+        ids = set()
+        for nr, b in enumerate(roh[:20], 1):
+            nb = normalize_broker(b, nr)
+            while nb["id"] in ids:
+                nb["id"] = _gen_id("b")
+            ids.add(nb["id"])
+            cfg["broker"].append(nb)
+    bids = [b["id"] for b in cfg["broker"]]
     cfg["gruppen"] = normalize_gruppen(raw.get("gruppen"))
     gids = set(g["id"] for g in cfg["gruppen"])
     tiles = raw.get("kacheln") or []
@@ -509,6 +540,8 @@ def normalize_config(raw):
             seen.add(nt["id"])
             if nt["gruppe"] not in gids:
                 nt["gruppe"] = ""
+            if nt["broker"] not in bids:
+                nt["broker"] = bids[0] if bids else ""
             cfg["kacheln"].append(nt)
     return cfg
 
@@ -522,7 +555,6 @@ class ConfigStore:
     def _load(self):
         if not os.path.exists(self.path):
             cfg = default_config()
-            cfg["broker"]["client_id"] = "kachel-" + _gen_id("")[:6]
             self._write(cfg)
             print("[Config] Neue Konfigurationsdatei angelegt: " + self.path)
             return cfg
@@ -542,9 +574,14 @@ class ConfigStore:
             self._write(cfg)
             return cfg
         cfg = normalize_config(raw)
-        if cfg["broker"]["client_id"] == "":
-            cfg["broker"]["client_id"] = "kachel-" + _gen_id("")[:6]
+        geaendert = isinstance(raw.get("broker"), dict)      # alte Einzel-Broker-Konfiguration
+        for b in cfg["broker"]:
+            if b["client_id"] == "":
+                b["client_id"] = "kachel-" + _gen_id("")[:6]
+                geaendert = True
+        if geaendert:
             self._write(cfg)
+            print("[Config] Konfiguration auf mehrere Broker umgestellt/ergänzt")
         return cfg
 
     def _write(self, cfg):
@@ -557,6 +594,14 @@ class ConfigStore:
     def save(self):
         with self.lock:
             self._write(self.cfg)
+
+    def broker(self, bid):
+        """Kopie der Einstellungen eines Brokers (oder None)."""
+        with self.lock:
+            for b in self.cfg["broker"]:
+                if b["id"] == bid:
+                    return dict(b)
+        return None
 
     def snapshot(self):
         with self.lock:
@@ -696,9 +741,12 @@ def mqtt_test_connection(bcfg):
 
 
 class MqttClient:
-    def __init__(self, store, topic_cache):
+    """Eine Verbindung zu genau einem Broker (je Broker eine Instanz)."""
+
+    def __init__(self, store, topic_cache, bid):
         self.store = store
         self.cache = topic_cache
+        self.bid = bid
         self.sock = None
         self.send_lock = threading.Lock()
         self.wake = threading.Event()
@@ -710,7 +758,7 @@ class MqttClient:
         self.denied = set()
         self.packet_id = 1
         self.last_send = 0.0
-        self.thread = threading.Thread(target=self._run, name="mqtt", daemon=True)
+        self.thread = threading.Thread(target=self._run, name="mqtt-" + bid, daemon=True)
 
     def start(self):
         self.thread.start()
@@ -763,8 +811,11 @@ class MqttClient:
 
     def wanted_filters(self):
         cfg = self.store.snapshot()
-        f = [cfg["broker"]["topic_filter"] or "#"]
+        b = self.store.broker(self.bid) or {}
+        f = [b.get("topic_filter") or "#"]
         for t in cfg["kacheln"]:
+            if t.get("broker") != self.bid:
+                continue
             for tp in tile_topics(t):
                 if tp not in f:
                     f.append(tp)
@@ -788,7 +839,11 @@ class MqttClient:
         backoff = 2
         while self.running:
             self.restart_flag = False
-            bcfg = self.store.snapshot()["broker"]
+            bcfg = self.store.broker(self.bid)
+            if bcfg is None:                       # Broker wurde geloescht
+                self.connected = False
+                self.status = "Broker entfernt"
+                break
             if not bcfg["host"]:
                 self.connected = False
                 self.status = "Kein Broker eingerichtet"
@@ -808,14 +863,14 @@ class MqttClient:
                 self.subscribed = set()
                 self.denied = set()
                 self.status = "Verbunden mit %s:%s" % (bcfg["host"], bcfg["port"])
-                print("[MQTT] " + self.status)
+                print("[MQTT %s] %s" % (self.bid, self.status))
                 backoff = 2
                 self.ensure_subscriptions()
                 self._loop(sock, buf, int(bcfg.get("keepalive", 30)))
             except Exception as e:
                 if self.running and not self.restart_flag:
                     self.status = "Fehler: %s" % e
-                    print("[MQTT] " + self.status)
+                    print("[MQTT %s] %s" % (self.bid, self.status))
             finally:
                 self.connected = False
                 self._close_socket()
@@ -873,8 +928,9 @@ class MqttClient:
 
 
 class TopicCache:
-    def __init__(self, store):
+    def __init__(self, store, bid=""):
         self.store = store
+        self.bid = bid
         self.lock = threading.Lock()
         self.data = {}   # topic -> (text, ts, retained, size, binary)
         self.counts = {}  # topic -> Anzahl empfangener Nachrichten (fuer den Punkt auf der Kachel)
@@ -882,7 +938,8 @@ class TopicCache:
     def _tile_topics(self):
         out = set()
         for t in self.store.cfg["kacheln"]:
-            out.update(tile_topics(t))
+            if t.get("broker") == self.bid:
+                out.update(tile_topics(t))
         return out
 
     def update(self, topic, payload, retained):
@@ -1163,12 +1220,57 @@ def openwrt_update_firewall(port):
 class App:
     def __init__(self):
         self.store = ConfigStore(CONFIG_PATH)
-        self.cache = TopicCache(self.store)
-        self.mqtt = MqttClient(self.store, self.cache)
+        self.clients = {}            # Broker-ID -> MqttClient
+        self.caches = {}             # Broker-ID -> TopicCache
+        self.leer_cache = TopicCache(self.store, "")
+        self.clients_lock = threading.Lock()
         self.server = None
         self.server_lock = threading.Lock()
         self.quit_event = threading.Event()
         self.letzte_klicks = {}   # Kachel-ID -> zuletzt gesendeter Payload
+
+    # --- Broker-Verwaltung ------------------------------------------------
+    def sync_brokers(self, neu_verbinden=()):
+        """Verbindungen an die Broker-Liste anpassen (neue starten, geloeschte beenden)."""
+        ids = [b["id"] for b in self.store.cfg["broker"]]
+        with self.clients_lock:
+            for bid in list(self.clients):
+                if bid not in ids:
+                    self.clients.pop(bid).stop()
+                    self.caches.pop(bid, None)
+            for bid in ids:
+                if bid not in self.clients:
+                    cache = TopicCache(self.store, bid)
+                    cl = MqttClient(self.store, cache, bid)
+                    self.caches[bid] = cache
+                    self.clients[bid] = cl
+                    cl.start()
+                elif bid in neu_verbinden:
+                    self.clients[bid].restart()
+
+    def cache_for(self, bid):
+        return self.caches.get(bid) or self.leer_cache
+
+    def client_for(self, bid):
+        return self.clients.get(bid)
+
+    def publish(self, bid, topic, payload, retain=False):
+        cl = self.client_for(bid)
+        if cl is None:
+            return False, "Kein Broker für diese Kachel gewählt"
+        return cl.publish(topic, payload, retain)
+
+    def ensure_subscriptions(self):
+        for cl in list(self.clients.values()):
+            cl.ensure_subscriptions()
+
+    def stop_all(self):
+        for cl in list(self.clients.values()):
+            cl.stop()
+
+    def standard_broker(self):
+        b = self.store.cfg["broker"]
+        return b[0]["id"] if b else ""
 
     # --- Server-Steuerung -------------------------------------------------
     def make_server(self, port):
@@ -1212,29 +1314,30 @@ class App:
     # --- API --------------------------------------------------------------
     def api_state(self):
         cfg = self.store.snapshot()
-        tiles = [evaluate_tile(t, self.cache) for t in cfg["kacheln"]]
+        tiles = [evaluate_tile(t, self.cache_for(t.get("broker"))) for t in cfg["kacheln"]]
         return {
             "titel": cfg["server"]["titel"],
             "version": APP_VERSION,
             "jetzt": time.time(),
-            "broker": {
-                "eingerichtet": bool(cfg["broker"]["host"]),
-                "verbunden": self.mqtt.connected,
-                "status": self.mqtt.status,
-            },
+            "broker": [{
+                "id": b["id"], "name": b["name"],
+                "eingerichtet": bool(b["host"]),
+                "verbunden": bool(self.client_for(b["id"]) and self.client_for(b["id"]).connected),
+                "status": self.client_for(b["id"]).status if self.client_for(b["id"]) else "wird gestartet ...",
+            } for b in cfg["broker"]],
             "gruppen": cfg["gruppen"],
             "kacheln": tiles,
         }
 
     def api_config(self):
         cfg = self.store.snapshot()
-        b = cfg["broker"]
-        b["passwort_gesetzt"] = bool(b.get("passwort"))
-        b["passwort"] = ""
+        for b in cfg["broker"]:
+            b["passwort_gesetzt"] = bool(b.get("passwort"))
+            b["passwort"] = ""
         port = self.server.server_address[1] if self.server else cfg["server"]["port"]
         return {
             "server": cfg["server"],
-            "broker": b,
+            "broker": cfg["broker"],
             "kacheln": cfg["kacheln"],
             "gruppen": cfg["gruppen"],
             "aktiver_port": port,
@@ -1248,9 +1351,11 @@ class App:
         }
 
     def broker_from_input(self, data):
-        cur = self.store.snapshot()["broker"]
+        """Eingaben der Webseite mit dem gespeicherten Broker zusammenfuehren (neu, wenn keine ID)."""
+        cur = self.store.broker(str(data.get("id") or "")) or neuer_broker(
+            "Broker %d" % (len(self.store.cfg["broker"]) + 1))
         merged = dict(cur)
-        for key in ("host", "port", "benutzer", "tls", "tls_zertifikat_nicht_pruefen", "client_id",
+        for key in ("name", "host", "port", "benutzer", "tls", "tls_zertifikat_nicht_pruefen", "client_id",
                     "topic_filter", "keepalive"):
             if key in data:
                 merged[key] = data[key]
@@ -1258,7 +1363,8 @@ class App:
             merged["passwort"] = ""
         elif data.get("passwort"):
             merged["passwort"] = data["passwort"]
-        tmp = normalize_config({"broker": merged})["broker"]
+        tmp = normalize_broker(merged, len(self.store.cfg["broker"]) + 1)
+        tmp["id"] = cur["id"]
         if not tmp["client_id"]:
             tmp["client_id"] = cur.get("client_id") or ("kachel-" + _gen_id("")[:6])
         return tmp
@@ -1331,7 +1437,8 @@ def make_handler(app):
                 cfg = app.store.snapshot()
                 mit_pw = (q.get("passwort") or ["0"])[0] == "1"
                 if not mit_pw:
-                    cfg["broker"]["passwort"] = ""
+                    for b in cfg["broker"]:
+                        b["passwort"] = ""
                 cfg["_export"] = "%s v%s, %s%s" % (APP_NAME, APP_VERSION, time.strftime("%Y-%m-%d %H:%M"),
                                                    "" if mit_pw else " (ohne Broker-Passwort)")
                 body = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
@@ -1341,18 +1448,21 @@ def make_handler(app):
                 return self._json(app.api_config())
             if p == "/api/topics":
                 qs = (q.get("q") or [""])[0]
+                bid = (q.get("b") or [""])[0] or app.standard_broker()
                 limit = _as_int((q.get("limit") or ["300"])[0], 300, 1, 2000)
-                total, found, items = app.cache.search(qs, limit)
+                total, found, items = app.cache_for(bid).search(qs, limit)
                 now = time.time()
                 out = []
                 for topic, (text, ts, retained, size, binary) in items:
                     out.append({"topic": topic, "wert": text[:120], "alter": round(now - ts, 1),
                                 "retained": retained, "binaer": binary})
+                cl = app.client_for(bid)
                 return self._json({"gesamt": total, "gefunden": found, "topics": out,
-                                   "verbunden": app.mqtt.connected})
+                                   "verbunden": bool(cl and cl.connected)})
             if p == "/api/topic":
                 t = (q.get("t") or [""])[0]
-                e = app.cache.get(t)
+                bid = (q.get("b") or [""])[0] or app.standard_broker()
+                e = app.cache_for(bid).get(t)
                 if e is None:
                     return self._json({"vorhanden": False})
                 text = e[0]
@@ -1395,10 +1505,40 @@ def make_handler(app):
                 if bcfg["host"] and any(c.isspace() for c in bcfg["host"]):
                     return self._err("Host darf keine Leerzeichen enthalten")
                 with app.store.lock:
-                    app.store.cfg["broker"] = bcfg
+                    liste = app.store.cfg["broker"]
+                    for i, b in enumerate(liste):
+                        if b["id"] == bcfg["id"]:
+                            liste[i] = bcfg
+                            break
+                    else:
+                        if len(liste) >= 20:
+                            return self._err("Höchstens 20 Broker möglich")
+                        liste.append(bcfg)
+                        # Kacheln ohne gueltigen Broker bekommen den ersten
+                        for t in app.store.cfg["kacheln"]:
+                            if not t.get("broker"):
+                                t["broker"] = liste[0]["id"]
                     app.store.save()
-                app.mqtt.restart()
-                return self._json({"ok": True})
+                app.sync_brokers(neu_verbinden=(bcfg["id"],))
+                return self._json({"ok": True, "id": bcfg["id"]})
+
+            if p == "/api/broker/delete":
+                bid = str(data.get("id") or "")
+                with app.store.lock:
+                    liste = app.store.cfg["broker"]
+                    if not any(b["id"] == bid for b in liste):
+                        return self._err("Broker nicht gefunden", 404)
+                    app.store.cfg["broker"] = [b for b in liste if b["id"] != bid]
+                    ersatz = app.store.cfg["broker"][0]["id"] if app.store.cfg["broker"] else ""
+                    umgehaengt = 0
+                    for t in app.store.cfg["kacheln"]:
+                        if t.get("broker") == bid:
+                            t["broker"] = ersatz
+                            umgehaengt += 1
+                    app.store.save()
+                app.sync_brokers()
+                app.ensure_subscriptions()
+                return self._json({"ok": True, "umgehaengt": umgehaengt})
 
             if p == "/api/broker/test":
                 bcfg = app.broker_from_input(data)
@@ -1409,6 +1549,8 @@ def make_handler(app):
                 tile = normalize_tile(data, keep_id=True)
                 if tile["gruppe"] not in set(g["id"] for g in app.store.cfg["gruppen"]):
                     tile["gruppe"] = ""
+                if tile["broker"] not in set(b["id"] for b in app.store.cfg["broker"]):
+                    tile["broker"] = app.standard_broker()
                 with app.store.lock:
                     tiles = app.store.cfg["kacheln"]
                     for i, t in enumerate(tiles):
@@ -1416,12 +1558,12 @@ def make_handler(app):
                             tiles[i] = tile
                             break
                     else:
-                        gruppe = tile["gruppe"]
+                        gruppe, broker = tile["gruppe"], tile["broker"]
                         tile = normalize_tile(data, keep_id=False)
-                        tile["gruppe"] = gruppe
+                        tile["gruppe"], tile["broker"] = gruppe, broker
                         tiles.append(tile)
                     app.store.save()
-                app.mqtt.ensure_subscriptions()
+                app.ensure_subscriptions()
                 return self._json({"ok": True, "kachel": tile})
 
             if p == "/api/config/upload":
@@ -1442,12 +1584,20 @@ def make_handler(app):
                     # geraetebezogene Werte behalten
                     neu["server"]["port"] = alt["server"]["port"]
                     neu["server"]["host"] = alt["server"]["host"]
-                    neu["broker"]["client_id"] = alt["broker"]["client_id"]
-                    if not neu["broker"]["passwort"] and neu["broker"]["benutzer"] == alt["broker"]["benutzer"]:
-                        neu["broker"]["passwort"] = alt["broker"]["passwort"]
+                    alt_b = {b["id"]: b for b in alt["broker"]}
+                    for b in neu["broker"]:
+                        a = alt_b.get(b["id"])
+                        if a is not None:
+                            b["client_id"] = a["client_id"]          # Client-ID dieses Geraets behalten
+                            if not b["passwort"] and b["benutzer"] == a["benutzer"]:
+                                b["passwort"] = a["passwort"]
+                        else:
+                            # Broker aus fremder Konfiguration: eigene Client-ID, sonst werfen
+                            # sich zwei Geraete am Broker gegenseitig raus
+                            b["client_id"] = "kachel-" + _gen_id("")[:6]
                     app.store.cfg = neu
                     app.store.save()
-                app.mqtt.restart()
+                app.sync_brokers(neu_verbinden=tuple(b["id"] for b in neu["broker"]))
                 print("[Config] Konfiguration hochgeladen: %d Kacheln, Sicherung: %s" % (len(neu["kacheln"]), sicherung or "-"))
                 return self._json({"ok": True, "kacheln": len(neu["kacheln"]),
                                    "sicherung": os.path.basename(sicherung) if sicherung else ""})
@@ -1502,7 +1652,7 @@ def make_handler(app):
                     return self._err("Für diesen Bereich ist kein Topic festgelegt")
                 ok, msg, n_ok = True, "Gesendet", 0
                 for sd in sendungen:
-                    o, m = app.mqtt.publish(sd["topic"], sd["payload"], sd["retain"])
+                    o, m = app.publish(tile.get("broker"), sd["topic"], sd["payload"], sd["retain"])
                     print("[MQTT] Schaltfläche '%s' [%s] -> %s = %s: %s" % (tile["name"], b["text"], sd["topic"], sd["payload"], m))
                     if o:
                         n_ok += 1
@@ -1530,8 +1680,8 @@ def make_handler(app):
                     return self._err("Kachel nicht gefunden", 404)
                 if not tile.get("klick_topic"):
                     return self._err("Für diese Kachel ist keine Aktion festgelegt")
-                payload = klick_payload(tile, app.cache, app.letzte_klicks)
-                ok, msg = app.mqtt.publish(tile["klick_topic"], payload, tile["klick_retain"])
+                payload = klick_payload(tile, app.cache_for(tile.get("broker")), app.letzte_klicks)
+                ok, msg = app.publish(tile.get("broker"), tile["klick_topic"], payload, tile["klick_retain"])
                 if ok:
                     app.letzte_klicks[tile["id"]] = payload
                 print("[MQTT] Kachel '%s' -> %s = %s: %s" % (tile["name"], tile["klick_topic"], payload, msg))
@@ -1539,7 +1689,9 @@ def make_handler(app):
 
             if p == "/api/preview":
                 tile = normalize_tile(data, keep_id=True)
-                return self._json(evaluate_tile(tile, app.cache))
+                if tile["broker"] not in set(b["id"] for b in app.store.cfg["broker"]):
+                    tile["broker"] = app.standard_broker()
+                return self._json(evaluate_tile(tile, app.cache_for(tile["broker"])))
 
             if p == "/api/quit":
                 if not getattr(sys, "frozen", False):
@@ -1725,6 +1877,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .tile.dreifach .tile-body{ justify-content:flex-end; }
   .tile-value.klein{ font-size:clamp(18px, 9cqi, 28px); }
   .preview-wrap .tile.schmal{ max-width:170px; }
+  .broker-card{ border:1px solid var(--border); border-radius:8px; padding:14px; margin-bottom:12px; background:#0f1216; }
+  .broker-card-head{ display:flex; align-items:center; gap:10px; margin-bottom:10px; }
+  .broker-card-head input.b-name{ flex:1; font-family:var(--sans); font-size:14px; font-weight:600; }
+  .broker-state{ display:flex; align-items:center; gap:8px; font-family:var(--mono); font-size:11.5px; color:var(--text-dim); margin-top:10px; word-break:break-word; }
   .gruppe-row{ display:flex; align-items:center; gap:8px; padding:8px 0; border-bottom:1px solid var(--border); flex-wrap:wrap; }
   .gruppe-row:last-child{ border-bottom:none; }
   .gruppe-row input[type=text]{ flex:1 1 180px; width:auto; }
@@ -1976,27 +2132,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   <div class="settings-section">
     <h2>MQTT-Broker</h2>
-    <div class="hint-text">Verbindung zum MQTT-Broker (z. B. Mosquitto). Nach dem Speichern werden alle Topics
-      des Filters (Standard <b>#</b> = alle) mitgelesen und stehen bei den Kacheln zur Auswahl.</div>
-    <div class="form-grid">
-      <div class="field"><label class="lbl">Host / IP</label><input type="text" id="bHost" placeholder="192.168.1.10" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
-      <div class="field"><label class="lbl">Port</label><input type="number" id="bPort" min="1" max="65535" inputmode="numeric"></div>
-      <div class="field"><label class="lbl">Benutzer (optional)</label><input type="text" id="bUser" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
-      <div class="field"><label class="lbl">Passwort (optional)</label><input type="password" id="bPass" autocomplete="new-password"></div>
-      <div class="field"><label class="lbl">Topic-Filter für die Topic-Suche</label><input type="text" id="bFilter" autocapitalize="off" spellcheck="false"></div>
-      <div class="field"><label class="lbl">Client-ID</label><input type="text" id="bClient" autocapitalize="off" spellcheck="false"></div>
-      <div class="full">
-        <div class="checkbox-row"><input type="checkbox" id="bTls"><label for="bTls">TLS verwenden (meist Port 8883)</label></div>
-        <div class="checkbox-row"><input type="checkbox" id="bInsecure"><label for="bInsecure">TLS-Zertifikat nicht prüfen (selbst signiert)</label></div>
-        <div class="checkbox-row" id="bPassClearRow" style="display:none;"><input type="checkbox" id="bPassClear"><label for="bPassClear">Gespeichertes Passwort löschen</label></div>
-      </div>
-    </div>
-    <div class="actions-row">
-      <button class="btn" onclick="saveBroker()">Speichern &amp; verbinden</button>
-      <button class="btn btn-ghost" onclick="testBroker()">Verbindung testen</button>
-      <span class="msg" id="brokerMsg"></span>
-    </div>
-    <div class="hint-text" style="margin:12px 0 0;">Status: <span id="brokerStatusLine" class="msg"></span></div>
+    <div class="hint-text">Ein oder mehrere MQTT-Broker (z. B. Mosquitto), die gleichzeitig verbunden sind. Jeder Broker liest die
+      Topics seines Filters (Standard <b>#</b> = alle) mit; im Kachel-Editor wählst du, von welchem Broker eine Kachel ihre Werte
+      bekommt und an welchen sie sendet.</div>
+    <div id="brokerList"></div>
+    <button class="btn btn-ghost" onclick="addBroker()">+ Broker hinzufügen</button>
   </div>
 
   <div class="settings-section">
@@ -2018,6 +2158,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="settings-section">
     <h2>Topic-Browser</h2>
     <div class="hint-text">Alle bisher empfangenen Topics. Mit <b>+ Kachel</b> direkt eine Kachel für das Topic anlegen.</div>
+    <select id="browserBroker" onchange="loadBrowser()" style="margin-bottom:8px; display:none;"></select>
     <input type="search" id="browserSearch" placeholder="Topic oder Wert suchen ..." oninput="loadBrowser()" autocapitalize="off" spellcheck="false">
     <div class="hint-text" id="browserCount" style="margin:8px 0 0;"></div>
     <div class="topic-browser-list" id="browserList"></div>
@@ -2083,6 +2224,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <option value="schmal">Schmal (halbe Breite)</option>
         </select></div>
       <div class="field full"><label class="lbl">Gruppe</label><select id="tGruppe"></select></div>
+      <div class="field full" id="tBrokerField"><label class="lbl">Broker</label>
+        <select id="tBroker" onchange="brokerGewechselt()"></select></div>
       <div class="full" id="dreiBox" style="display:none;">
         <div class="hint-text">Jeder Bereich sendet beim Antippen seinen eigenen Payload an sein eigenes Topic –
           z. B. für einen Rollladen: oben hoch, Mitte Stopp, unten runter.</div>
@@ -2319,7 +2462,7 @@ function renderTiles(){
   if(!STATE) return;
   const nowServer = STATE.jetzt + (Date.now() - STATE_AT) / 1000;
   if(!STATE.kacheln.length){
-    const noBroker = !STATE.broker.eingerichtet;
+    const noBroker = !(STATE.broker || []).some(b => b.eingerichtet);
     setHtml(main, `<div class="empty-state"><h2>Noch keine Kacheln</h2>
       <div>${noBroker ? 'Zuerst unter Einstellungen den MQTT-Broker eintragen, danach Topics als Kacheln anlegen.' : 'Unter Einstellungen Topics auswählen und als Kacheln anlegen.'}</div>
       <button class="btn" onclick="enterSettings()">&#9881; Einstellungen öffnen</button></div>`);
@@ -2369,11 +2512,15 @@ async function tasteClick(ev, id, nr){
 
 function renderBroker(){
   if(!STATE) return;
-  const b = STATE.broker;
-  const line = document.getElementById('brokerStatusLine');
-  const cls = 'msg ' + (b.verbunden ? 'ok' : (b.eingerichtet ? 'err' : ''));
-  if(line.textContent !== b.status) line.textContent = b.status;
-  if(line.className !== cls) line.className = cls;
+  for(const b of STATE.broker || []){
+    const card = document.querySelector(`.broker-card[data-bid="${b.id}"]`);
+    if(!card) continue;
+    const st = card.querySelector('.b-status'), dot = card.querySelector('.status-dot');
+    const txt = b.eingerichtet ? b.status : 'Kein Host eingetragen';
+    const cls = 'status-dot ' + (b.verbunden ? 'online' : (b.eingerichtet ? '' : 'idle'));
+    if(st.textContent !== txt) st.textContent = txt;
+    if(dot.className !== cls) dot.className = cls;
+  }
 }
 
 async function refresh(){
@@ -2444,18 +2591,9 @@ function exitSettings(){
 }
 
 function fillSettings(){
-  const b = CFG.broker, s = CFG.server;
-  document.getElementById('bHost').value = b.host;
-  document.getElementById('bPort').value = b.port;
-  document.getElementById('bUser').value = b.benutzer;
-  document.getElementById('bPass').value = '';
-  document.getElementById('bPass').placeholder = b.passwort_gesetzt ? '(gespeichert - leer lassen = unverändert)' : '';
-  document.getElementById('bPassClearRow').style.display = b.passwort_gesetzt ? 'flex' : 'none';
-  document.getElementById('bPassClear').checked = false;
-  document.getElementById('bFilter').value = b.topic_filter;
-  document.getElementById('bClient').value = b.client_id;
-  document.getElementById('bTls').checked = b.tls;
-  document.getElementById('bInsecure').checked = b.tls_zertifikat_nicht_pruefen;
+  const s = CFG.server;
+  renderBrokerList();
+  fillBrokerSelects();
   document.getElementById('sTitle').value = s.titel;
   document.getElementById('sPort').value = CFG.aktiver_port;
   document.getElementById('sBrowser').checked = s.browser_oeffnen;
@@ -2473,7 +2611,7 @@ function renderManageList(){
   if(!tiles.length){ el.innerHTML = '<div class="t-empty">Noch keine Kacheln angelegt.</div>'; return; }
   el.innerHTML = tiles.map((t, i) => `<div class="manage-row">
       <div class="manage-icon">${iconSvg(t.symbol)}</div>
-      <div class="manage-info">${esc(t.name)}<div class="manage-sub">${t.typ === 'dreifach' ? 'Schaltfläche (3 Bereiche)' + (t.topic ? ' &middot; ' : '') : ''}${t.typ === 'dreifach' && !t.topic ? '' : esc(t.topic || '(kein Topic)')}${t.breite === 'schmal' ? ' &middot; schmal' : ''}${t.gruppe && (CFG.gruppen || []).find(g => g.id === t.gruppe) ? ' &middot; Gruppe: ' + esc(CFG.gruppen.find(g => g.id === t.gruppe).name) : ''}${t.json_feld ? ' &rarr; ' + esc(t.json_feld) : ''}${t.einheit ? ' &middot; ' + esc(t.einheit) : ''}${t.schwellwerte.length ? ' &middot; ' + t.schwellwerte.length + ' Schwellwert(e)' : ''}${(t.zusatz_topics || []).length ? ' &middot; +' + t.zusatz_topics.length + ' Topic(s)' : ''}${t.klick_topic ? ' &middot; ' + (t.klick_modus === 'umschalten' ? 'Umschalten: ' : 'Aktion: ') + esc(t.klick_topic) : ''}</div></div>
+      <div class="manage-info">${esc(t.name)}<div class="manage-sub">${t.typ === 'dreifach' ? 'Schaltfläche (3 Bereiche)' + (t.topic ? ' &middot; ' : '') : ''}${t.typ === 'dreifach' && !t.topic ? '' : esc(t.topic || '(kein Topic)')}${t.breite === 'schmal' ? ' &middot; schmal' : ''}${t.gruppe && (CFG.gruppen || []).find(g => g.id === t.gruppe) ? ' &middot; Gruppe: ' + esc(CFG.gruppen.find(g => g.id === t.gruppe).name) : ''}${(CFG.broker || []).length > 1 ? ' &middot; Broker: ' + esc(brokerName(t.broker) || '–') : ''}${t.json_feld ? ' &rarr; ' + esc(t.json_feld) : ''}${t.einheit ? ' &middot; ' + esc(t.einheit) : ''}${t.schwellwerte.length ? ' &middot; ' + t.schwellwerte.length + ' Schwellwert(e)' : ''}${(t.zusatz_topics || []).length ? ' &middot; +' + t.zusatz_topics.length + ' Topic(s)' : ''}${t.klick_topic ? ' &middot; ' + (t.klick_modus === 'umschalten' ? 'Umschalten: ' : 'Aktion: ') + esc(t.klick_topic) : ''}</div></div>
       <div class="manage-actions">
         <button class="btn-mini" onclick="moveTile(${i},-1)" ${i === 0 ? 'disabled' : ''} title="nach oben">&uarr;</button>
         <button class="btn-mini" onclick="moveTile(${i},1)" ${i === tiles.length - 1 ? 'disabled' : ''} title="nach unten">&darr;</button>
@@ -2546,33 +2684,127 @@ async function deleteTile(id){
   await loadConfig(); renderManageList();
 }
 
-function brokerInput(){
+/* ---------- Broker (mehrere) ---------- */
+let NEUE_BROKER = 0;
+function brokerCardHtml(b){
+  const key = b.id || ('neu' + b._neu);
+  const f = (cls, label, val, extra) => `<div class="field"><label class="lbl">${label}</label><input class="${cls}" value="${esc(val)}" ${extra || 'type="text" autocomplete="off" autocapitalize="off" spellcheck="false"'}></div>`;
+  return `<div class="broker-card" data-bid="${esc(b.id || '')}" data-key="${esc(key)}">
+    <div class="broker-card-head"><input type="text" class="b-name" maxlength="40" value="${esc(b.name)}" placeholder="Name, z. B. Haus"></div>
+    <div class="form-grid">
+      ${f('b-host', 'Host / IP', b.host, 'type="text" placeholder="192.168.1.10" autocomplete="off" autocapitalize="off" spellcheck="false"')}
+      ${f('b-port', 'Port', b.port, 'type="number" min="1" max="65535" inputmode="numeric"')}
+      ${f('b-user', 'Benutzer (optional)', b.benutzer)}
+      <div class="field"><label class="lbl">Passwort (optional)</label><input type="password" class="b-pass" autocomplete="new-password"
+        placeholder="${b.passwort_gesetzt ? '(gespeichert - leer lassen = unverändert)' : ''}"></div>
+      ${f('b-filter', 'Topic-Filter für die Topic-Suche', b.topic_filter)}
+      ${f('b-client', 'Client-ID', b.client_id)}
+      <div class="full">
+        <div class="checkbox-row"><input type="checkbox" class="b-tls" id="tls_${key}" ${b.tls ? 'checked' : ''}><label for="tls_${key}">TLS verwenden (meist Port 8883)</label></div>
+        <div class="checkbox-row"><input type="checkbox" class="b-insecure" id="ins_${key}" ${b.tls_zertifikat_nicht_pruefen ? 'checked' : ''}><label for="ins_${key}">TLS-Zertifikat nicht prüfen (selbst signiert)</label></div>
+        ${b.passwort_gesetzt ? `<div class="checkbox-row"><input type="checkbox" class="b-passclear" id="pc_${key}"><label for="pc_${key}">Gespeichertes Passwort löschen</label></div>` : ''}
+      </div>
+    </div>
+    <div class="actions-row">
+      <button class="btn" onclick="saveBroker(this)">Speichern &amp; verbinden</button>
+      <button class="btn btn-ghost" onclick="testBroker(this)">Verbindung testen</button>
+      <button class="btn btn-danger" onclick="deleteBroker(this)">${b.id ? 'Löschen' : 'Verwerfen'}</button>
+      <span class="msg b-msg"></span>
+    </div>
+    <div class="broker-state"><span class="status-dot idle"></span><span class="b-status">${b.id ? '' : 'noch nicht gespeichert'}</span></div>
+  </div>`;
+}
+function renderBrokerList(){
+  const el = document.getElementById('brokerList');
+  // noch nicht gespeicherte neue Broker behalten
+  const neu = Array.from(el.querySelectorAll('.broker-card[data-bid=""]')).map(c => c.outerHTML).join('');
+  el.innerHTML = (CFG.broker || []).map(brokerCardHtml).join('') + neu;
+  if(!el.children.length) el.innerHTML = '<div class="t-empty">Kein Broker eingerichtet.</div>';
+  renderBroker();
+}
+function addBroker(){
+  NEUE_BROKER++;
+  const el = document.getElementById('brokerList');
+  const leer = el.querySelector('.t-empty'); if(leer) leer.remove();
+  const n = (CFG.broker || []).length + el.querySelectorAll('.broker-card[data-bid=""]').length + 1;
+  el.insertAdjacentHTML('beforeend', brokerCardHtml({id:'', _neu: NEUE_BROKER, name:'Broker ' + n, host:'', port:1883, benutzer:'',
+    topic_filter:'#', client_id:'', tls:false, tls_zertifikat_nicht_pruefen:false, passwort_gesetzt:false}));
+  el.lastElementChild.querySelector('.b-host').focus();
+}
+function brokerInput(card){
+  const q = c => card.querySelector(c);
   return {
-    host: document.getElementById('bHost').value.trim(),
-    port: document.getElementById('bPort').value,
-    benutzer: document.getElementById('bUser').value,
-    passwort: document.getElementById('bPass').value,
-    passwort_loeschen: document.getElementById('bPassClear').checked,
-    topic_filter: document.getElementById('bFilter').value.trim() || '#',
-    client_id: document.getElementById('bClient').value.trim(),
-    tls: document.getElementById('bTls').checked,
-    tls_zertifikat_nicht_pruefen: document.getElementById('bInsecure').checked,
+    id: card.dataset.bid || '',
+    name: q('.b-name').value.trim(),
+    host: q('.b-host').value.trim(),
+    port: q('.b-port').value,
+    benutzer: q('.b-user').value,
+    passwort: q('.b-pass').value,
+    passwort_loeschen: !!(q('.b-passclear') && q('.b-passclear').checked),
+    topic_filter: q('.b-filter').value.trim() || '#',
+    client_id: q('.b-client').value.trim(),
+    tls: q('.b-tls').checked,
+    tls_zertifikat_nicht_pruefen: q('.b-insecure').checked,
   };
+}
+function brokerMsg(card, text, ok){
+  const el = card.querySelector('.b-msg');
+  el.textContent = text || '';
+  el.className = 'msg b-msg ' + (ok ? 'ok' : 'err');
+}
+async function saveBroker(btn){
+  const card = btn.closest('.broker-card');
+  const r = await api('/api/broker', brokerInput(card));
+  if(!r.ok){ brokerMsg(card, r.fehler, false); return; }
+  if(!card.dataset.bid) card.remove();          // neue Karte wird durch die gespeicherte ersetzt
+  await loadConfig(); renderBrokerList(); renderManageList(); fillBrokerSelects();
+  const neu = document.querySelector(`.broker-card[data-bid="${r.id}"]`);
+  if(neu) brokerMsg(neu, 'Gespeichert - verbinde ...', true);
+  setTimeout(() => { refresh(); loadBrowser(); }, 2000);
+}
+async function testBroker(btn){
+  const card = btn.closest('.broker-card');
+  brokerMsg(card, 'Teste ...', true);
+  const r = await api('/api/broker/test', brokerInput(card));
+  brokerMsg(card, r.meldung || r.fehler, r.ok);
+}
+async function deleteBroker(btn){
+  const card = btn.closest('.broker-card');
+  const bid = card.dataset.bid;
+  if(!bid){ card.remove(); return; }
+  const b = CFG.broker.find(x => x.id === bid);
+  const n = CFG.kacheln.filter(t => t.broker === bid).length;
+  const rest = CFG.broker.filter(x => x.id !== bid);
+  const txt = `Broker „${b ? b.name : bid}“ löschen?` + (n ? ` ${n} Kachel(n) nutzen ihn – sie werden ` +
+    (rest.length ? `auf „${rest[0].name}“ umgestellt.` : 'danach keinen Broker mehr haben.') : '');
+  if(!await confirmDialog('Broker löschen', txt, 'Löschen')) return;
+  const r = await api('/api/broker/delete', {id: bid});
+  if(!r.ok){ brokerMsg(card, r.fehler, false); return; }
+  await loadConfig(); renderBrokerList(); renderManageList(); fillBrokerSelects(); refresh();
+}
+function brokerName(bid){
+  const b = (CFG && CFG.broker || []).find(x => x.id === bid);
+  return b ? b.name : '';
+}
+function fillBrokerSelects(){
+  const opts = (CFG.broker || []).map(b => `<option value="${esc(b.id)}">${esc(b.name)}${b.host ? ' (' + esc(b.host) + ')' : ''}</option>`).join('');
+  const mehrere = (CFG.broker || []).length > 1;
+  const bb = document.getElementById('browserBroker');
+  const alt = bb.value;
+  bb.innerHTML = opts;
+  if(alt && (CFG.broker || []).some(b => b.id === alt)) bb.value = alt;
+  bb.style.display = mehrere ? '' : 'none';
+}
+function browserBroker(){ return document.getElementById('browserBroker').value || ((CFG && CFG.broker[0]) ? CFG.broker[0].id : ''); }
+function editorBroker(){ return document.getElementById('tBroker').value || ((CFG && CFG.broker[0]) ? CFG.broker[0].id : ''); }
+function brokerGewechselt(){
+  lastDetailTopic = null;
+  loadTopicDetail(); fillTopicDatalist(); updateZusatzWerte(); schedulePreview();
 }
 function setMsg(id, text, ok){
   const el = document.getElementById(id);
   el.textContent = text || '';
   el.className = 'msg ' + (ok ? 'ok' : 'err');
-}
-async function saveBroker(){
-  const r = await api('/api/broker', brokerInput());
-  if(r.ok){ setMsg('brokerMsg', 'Gespeichert - verbinde ...', true); await loadConfig(); fillSettings(); setTimeout(loadBrowser, 2500); }
-  else setMsg('brokerMsg', r.fehler, false);
-}
-async function testBroker(){
-  setMsg('brokerMsg', 'Teste ...', true);
-  const r = await api('/api/broker/test', brokerInput());
-  setMsg('brokerMsg', r.meldung || r.fehler, r.ok);
 }
 
 async function saveServer(){
@@ -2616,7 +2848,8 @@ async function uploadConfig(input){
     setMsg('ulMsg', 'Keine gültige Konfigurationsdatei.', false); return;
   }
   const n = Array.isArray(cfg.kacheln) ? cfg.kacheln.length : 0;
-  const host = cfg.broker && cfg.broker.host ? cfg.broker.host + ':' + (cfg.broker.port || 1883) : '(kein Broker)';
+  const bl = Array.isArray(cfg.broker) ? cfg.broker : (cfg.broker ? [cfg.broker] : []);
+  const host = bl.filter(b => b && b.host).map(b => b.host + ':' + (b.port || 1883)).join(', ') || '(kein Broker)';
   if(!await confirmDialog('Konfiguration übernehmen',
       `„${f.name}“ enthält ${n} Kachel(n), Broker ${host}. Die aktuelle Konfiguration wird ersetzt (eine Sicherung wird angelegt).`,
       'Übernehmen')) return;
@@ -2633,14 +2866,15 @@ function loadBrowser(){
   clearTimeout(browserTimer);
   browserTimer = setTimeout(async () => {
     const q = document.getElementById('browserSearch').value;
-    const r = await fetch('/api/topics?limit=300&q=' + encodeURIComponent(q)).then(r => r.json());
+    const bid = browserBroker();
+    const r = await fetch('/api/topics?limit=300&b=' + encodeURIComponent(bid) + '&q=' + encodeURIComponent(q)).then(r => r.json());
     document.getElementById('browserCount').textContent =
       `${r.gesamt} Topics empfangen` + (q ? `, ${r.gefunden} passend` : '') + (r.gefunden > r.topics.length ? ` (erste ${r.topics.length} angezeigt)` : '') + (r.verbunden ? '' : ' - Broker nicht verbunden');
     const el = document.getElementById('browserList');
     if(!r.topics.length){ el.innerHTML = `<div class="t-empty">${r.gesamt ? 'Keine Treffer.' : 'Noch keine Topics empfangen.'}</div>`; return; }
     el.innerHTML = r.topics.map(t => `<div class="topic-row">
         <div class="t-info"><div class="t-name">${esc(t.topic)}</div><div class="t-val">${esc(t.wert)}</div></div>
-        <button class="btn-mini" data-topic="${esc(t.topic)}" onclick="openTileModal(null, this.dataset.topic)">+ Kachel</button></div>`).join('');
+        <button class="btn-mini" data-topic="${esc(t.topic)}" data-broker="${esc(bid)}" onclick="openTileModal(null, this.dataset.topic, this.dataset.broker)">+ Kachel</button></div>`).join('');
   }, 200);
 }
 
@@ -2653,10 +2887,16 @@ function blankTile(){
           tasten:['▲ Hoch', '■ Stopp', '▼ Runter'].map(text => ({text, sendungen:[{topic:'', payload:'', retain:false}],
                   status_topic:'', status_json:'', status_wert:''}))};
 }
-async function openTileModal(id, topic){
+async function openTileModal(id, topic, broker){
   if(!CFG) await loadConfig();
   const src = id ? CFG.kacheln.find(t => t.id === id) : null;
   editTile = Object.assign(blankTile(), JSON.parse(JSON.stringify(src || {})));
+  if(broker) editTile.broker = broker;
+  const bsel = document.getElementById('tBroker');
+  bsel.innerHTML = (CFG.broker || []).map(b => `<option value="${esc(b.id)}">${esc(b.name)}${b.host ? ' (' + esc(b.host) + ')' : ''}</option>`).join('');
+  if(editTile.broker && (CFG.broker || []).some(b => b.id === editTile.broker)) bsel.value = editTile.broker;
+  document.getElementById('tBrokerField').style.display = (CFG.broker || []).length > 1 ? '' : 'none';
+  lastDetailTopic = null;
   if(topic){
     editTile.topic = topic;
     if(!editTile.name){ const p = topic.split('/').filter(Boolean); editTile.name = p.slice(-2).join(' ').slice(0, 60); }
@@ -2731,6 +2971,7 @@ function readTileForm(){
   editTile.typ = document.getElementById('tTyp').value;
   editTile.breite = document.getElementById('tBreite').value;
   editTile.gruppe = document.getElementById('tGruppe').value;
+  editTile.broker = editorBroker();
   editTile.tasten = Array.from(document.querySelectorAll('#dreiList .tri-edit')).map(b => ({
     text: b.querySelector('.d-text').value,
     sendungen: Array.from(b.querySelectorAll('.send-row')).map(r => ({
@@ -2845,7 +3086,7 @@ async function updateZusatzWerte(){
     const el = b.querySelector('.z-current');
     if(!topic){ el.textContent = 'Aktuell: -'; continue; }
     try{
-      const r = await fetch('/api/topic?t=' + encodeURIComponent(topic)).then(r => r.json());
+      const r = await fetch('/api/topic?b=' + encodeURIComponent(editorBroker()) + '&t=' + encodeURIComponent(topic)).then(r => r.json());
       const txt = 'Aktuell: ' + (r.vorhanden ? r.wert.slice(0, 160) : 'noch nichts empfangen');
       if(el.textContent !== txt) el.textContent = txt;
     }catch(e){}
@@ -2938,7 +3179,7 @@ function updateKlickFelder(){
 }
 async function fillTopicDatalist(){
   try{
-    const r = await fetch('/api/topics?limit=1000').then(r => r.json());
+    const r = await fetch('/api/topics?limit=1000&b=' + encodeURIComponent(editorBroker())).then(r => r.json());
     document.getElementById('topicDatalist').innerHTML = r.topics.map(t => `<option value="${esc(t.topic)}">`).join('');
   }catch(e){}
 }
@@ -2963,7 +3204,7 @@ async function loadTopicDetail(silent){
   const box = document.getElementById('tPayload');
   const fw = document.getElementById('jsonFieldWrap');
   if(!topic){ box.textContent = '-'; fw.style.display = 'none'; lastDetailTopic = null; return; }
-  const r = await fetch('/api/topic?t=' + encodeURIComponent(topic)).then(r => r.json());
+  const r = await fetch('/api/topic?b=' + encodeURIComponent(editorBroker()) + '&t=' + encodeURIComponent(topic)).then(r => r.json());
   if(!r.vorhanden){ box.textContent = 'Für dieses Topic wurde noch nichts empfangen.'; fw.style.display = 'none'; return; }
   if(box.textContent !== r.wert) box.textContent = r.wert;
   if(silent && lastDetailTopic === topic) return;
@@ -2990,7 +3231,7 @@ function updateSuggest(){
   clearTimeout(sgTimer);
   sgTimer = setTimeout(async () => {
     const q = document.getElementById('tTopic').value.trim();
-    const r = await fetch('/api/topics?limit=60&q=' + encodeURIComponent(q)).then(r => r.json());
+    const r = await fetch('/api/topics?limit=60&b=' + encodeURIComponent(editorBroker()) + '&q=' + encodeURIComponent(q)).then(r => r.json());
     const el = document.getElementById('topicSuggest');
     if(!r.topics.length){
       el.innerHTML = `<div class="t-empty">${r.gesamt ? 'Kein passendes Topic - Eingabe wird übernommen.' : (r.verbunden ? 'Noch keine Topics empfangen.' : 'Broker nicht verbunden - Topic kann trotzdem eingegeben werden.')}</div>`;
@@ -3103,7 +3344,7 @@ def main():
               (port, app.store.cfg["server"]["port"]))
     app.server = srv
     app.start_server(srv)
-    app.mqtt.start()
+    app.sync_brokers()
     for ip in local_ips():
         print("[Server] Webseite: http://%s:%d" % (ip, port))
     if getattr(sys, "frozen", False) and app.store.cfg["server"].get("browser_oeffnen", True):
@@ -3116,7 +3357,7 @@ def main():
     except KeyboardInterrupt:
         pass
     print("[Server] Wird beendet ...")
-    app.mqtt.stop()
+    app.stop_all()
     try:
         app.server.shutdown()
     except Exception:

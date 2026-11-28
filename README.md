@@ -4,7 +4,7 @@ Lokales Web-Dashboard, das Werte aus **MQTT-Topics als Kacheln** anzeigt – im
 dunklen, technischen Design des Drucker Dashboards MK6. Ein einziges
 Python-Skript (`app.py`), **keine Zusatzpakete**, keine Cloud.
 
-**Version: 1.10.1**
+**Version: 1.11.0**
 
 ![Vorschau: Kachel-Ansicht am Rechner und auf dem iPhone](docs/vorschau.png)
 
@@ -17,8 +17,11 @@ Python-Skript (`app.py`), **keine Zusatzpakete**, keine Cloud.
 
 ## Funktionen
 
-- MQTT-Broker auf der Webseite eintragen (Host, Port, Benutzer/Passwort, optional TLS),
-  mit **„Verbindung testen“** und Verbindungsstatus in den Einstellungen.
+- **Mehrere MQTT-Broker gleichzeitig**: beliebig viele Broker (bis 20) auf der Webseite eintragen
+  (Name, Host, Port, Benutzer/Passwort, optional TLS), je mit **„Verbindung testen“** und eigenem
+  Verbindungsstatus. Jede Kachel wird im Editor einem Broker zugeordnet – Werte, weitere Topics,
+  Aktionen und Schaltflächen laufen dann über diesen Broker. Fällt ein Broker aus, laufen die
+  anderen ungestört weiter.
 - Alle empfangenen Topics werden mitgelesen (Filter einstellbar, Standard `#`) und
   stehen im **Topic-Browser** bzw. in der **Topic-Suche** der Kachel zur Auswahl.
 - Jede Kachel zeigt den Wert eines Topics mit
@@ -115,9 +118,9 @@ direkt neben der App.
 ## 4. GL.iNet Brume 2 – Zip kopieren und installieren (ohne GitHub)
 
 ```
-scp MQTT-Kachel-Dashboard-MK1-v1.10.1.zip root@<BRUME-IP>:/tmp/
+scp MQTT-Kachel-Dashboard-MK1-v1.11.0.zip root@<BRUME-IP>:/tmp/
 ssh root@<BRUME-IP>
-cd /tmp && unzip -o MQTT-Kachel-Dashboard-MK1-v1.10.1.zip
+cd /tmp && unzip -o MQTT-Kachel-Dashboard-MK1-v1.11.0.zip
 sh MQTT-Kachel-Dashboard-MK1/install.sh
 ```
 
@@ -162,7 +165,9 @@ werden: `brume2/offline-paket-bauen-windows.bat` bzw.
 ## 5. Bedienung
 
 1. **Einstellungen → MQTT-Broker**: Host/IP und Port eintragen, ggf. Benutzer und
-   Passwort, *Verbindung testen*, dann *Speichern & verbinden*.
+   Passwort, *Verbindung testen*, dann *Speichern & verbinden*. Weitere Broker mit
+   **+ Broker hinzufügen**. Bei mehreren Brokern erscheint im Kachel-Editor und im
+   Topic-Browser eine Auswahl „Broker“.
 2. **Kachel anlegen**: *+ Kachel hinzufügen* (oder im Topic-Browser bei einem Topic
    *+ Kachel*). Topic eintippen – passende Topics mit aktuellem Wert erscheinen zur
    Auswahl. Ist der Inhalt JSON, das gewünschte Feld anklicken.
@@ -199,11 +204,14 @@ gesichert und das Programm startet mit Standardwerten.
 ```json
 {
   "server": { "port": 8085, "host": "0.0.0.0", "titel": "MQTT Kacheln", "browser_oeffnen": true },
-  "broker": {
-    "host": "192.168.1.10", "port": 1883, "benutzer": "", "passwort": "",
-    "tls": false, "tls_zertifikat_nicht_pruefen": false,
-    "client_id": "kachel-ab12cd", "topic_filter": "#", "keepalive": 30
-  },
+  "broker": [
+    { "id": "b1", "name": "Haus", "host": "192.168.1.10", "port": 1883, "benutzer": "", "passwort": "",
+      "tls": false, "tls_zertifikat_nicht_pruefen": false,
+      "client_id": "kachel-ab12cd", "topic_filter": "#", "keepalive": 30 },
+    { "id": "b2", "name": "Garage", "host": "192.168.1.20", "port": 1883, "benutzer": "", "passwort": "",
+      "tls": false, "tls_zertifikat_nicht_pruefen": false,
+      "client_id": "kachel-cd34ef", "topic_filter": "#", "keepalive": 30 }
+  ],
   "kacheln": [
     {
       "id": "k1a2b3c4d", "name": "Trockner", "topic": "tele/trockner/SENSOR",
@@ -219,7 +227,7 @@ gesichert und das Programm startet mit Standardwerten.
       "klick_retain": false, "klick_bestaetigen": true,
       "klick_modus": "fest", "klick_wert_1": "1", "klick_wert_2": "0",
       "klick_zustand_topic": "", "klick_zustand_json": "",
-      "typ": "anzeige", "breite": "normal", "gruppe": ""
+      "typ": "anzeige", "breite": "normal", "gruppe": "", "broker": "b1"
     }
   ]
 }
@@ -228,6 +236,7 @@ gesichert und das Programm startet mit Standardwerten.
 - `vergleich`: `>=`, `>`, `<=`, `<`, `==`, `!=`, `enthaelt`
 - `farbe`: `gruen`, `orange`, `rot`, `blau`, `gelb`, `lila`, `grau`
 - `nachkommastellen`: `-1` = automatisch
+- `broker`: Liste der Broker; in jeder Kachel verweist `broker` auf die `id` des Brokers
 - `typ`: `anzeige` oder `dreifach` (Schaltfläche mit `tasten`: drei Einträge mit `text`,
   `sendungen` = Liste aus `topic`/`payload`/`retain`, sowie `status_wert`, `status_topic`, `status_json`); `breite`: `normal` oder `schmal`; `gruppe`: ID aus der Liste `gruppen`
   (`{"id", "name", "eingeklappt"}`) oder leer
@@ -238,8 +247,10 @@ gesichert und das Programm startet mit Standardwerten.
 
 ## 7. Hinweise
 
-- Die **Client-ID** muss pro Programm-Instanz eindeutig sein. Laufen zwei Instanzen
+- Die **Client-ID** muss pro Programm-Instanz und Broker eindeutig sein. Laufen zwei Instanzen
   mit derselben Client-ID am selben Broker, werfen sie sich gegenseitig raus.
+- Konfigurationen älterer Versionen (ein einzelner Broker) werden beim Start automatisch in die
+  Broker-Liste übernommen („Broker 1“); Client-ID und Kachel-Zuordnung bleiben erhalten.
 - Bei sehr großen Brokern (tausende Topics, Kamerabilder) den **Topic-Filter**
   einschränken, z. B. `haus/#`. Kachel-Topics werden immer zusätzlich abonniert.
 - Die Webseite hat **keinen Passwortschutz** – nur im eigenen Netz betreiben.
@@ -264,6 +275,8 @@ brume2/offline-paket-bauen-*    Offline-Paket lokal bauen (Windows/Mac)
 
 ## Versionen
 
+- **1.11.0** – Mehrere MQTT-Broker gleichzeitig: eigene Verbindung je Broker, Broker-Zuordnung je
+  Kachel, Broker-Auswahl im Editor und Topic-Browser; alte Konfigurationen werden übernommen.
 - **1.10.1** – Seite springt bei neuen Werten nicht mehr nach oben: Kacheln werden gezielt aktualisiert
   statt neu aufgebaut, Scrollposition (Seite und Kachel-Editor) bleibt erhalten.
 - **1.10.0** – Kacheln in den Einstellungen kopieren (inkl. aller Einstellungen, Gruppe und Sendungen).
